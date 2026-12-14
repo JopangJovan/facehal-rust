@@ -31,7 +31,7 @@ unsafe extern "C" fn iface_on_transact(
                     let _ = AParcel_writeInt32(cp, 0); // componentInfo = []
                 });
                 let _ = AParcel_writeByte(p, 1);     // FaceSensorType::RGB = 1
-                let _ = AParcel_writeBool(p, false); // halControlsPreview = false
+                let _ = AParcel_writeBool(p, true);  // halControlsPreview = true (live previewSurface!)
                 let _ = AParcel_writeInt32(p, 0);    // previewDisplayId = 0
                 let _ = AParcel_writeInt32(p, 640);  // enrollPreviewWidth
                 let _ = AParcel_writeInt32(p, 480);  // enrollPreviewHeight

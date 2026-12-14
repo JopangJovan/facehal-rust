@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
-use crate::binder::{log_msg, ANDROID_LOG_INFO, ANDROID_LOG_WARN};
+use crate::binder::{log_msg, NativeHandleBuf, ANDROID_LOG_INFO, ANDROID_LOG_WARN};
 
 pub const CAM_WIDTH: i32 = 640;
 pub const CAM_HEIGHT: i32 = 480;
@@ -31,7 +31,6 @@ extern "C" {
 #[repr(C)] struct ACaptureSessionOutputContainer { _u: [u8; 0] }
 #[repr(C)] struct AImageReader { _u: [u8; 0] }
 #[repr(C)] struct AImage { _u: [u8; 0] }
-#[repr(C)] struct ANativeWindow { _u: [u8; 0] }
 
 #[repr(C)]
 struct ACameraIdList {
@@ -68,6 +67,9 @@ struct AImageReader_ImageListener {
     on_image_available: Option<unsafe extern "C" fn(*mut c_void, *mut AImageReader)>,
 }
 
+/// Vendor-namespace Camera2 NDK API (`libcamera2ndk_vendor.so` + LLNDK `libmediandk.so`).
+/// Accepts `const native_handle_t*` directly for both `AImageReader_getWindowNativeHandle`
+/// and `ISession::enroll(..., previewSurface)`!
 struct CamApi {
     mgr_create: unsafe extern "C" fn() -> *mut ACameraManager,
     mgr_delete: unsafe extern "C" fn(*mut ACameraManager),
@@ -80,12 +82,12 @@ struct CamApi {
     dev_close: unsafe extern "C" fn(*mut ACameraDevice) -> c_int,
     dev_create_req: unsafe extern "C" fn(*const ACameraDevice, c_int, *mut *mut ACaptureRequest) -> c_int,
     req_free: unsafe extern "C" fn(*mut ACaptureRequest),
-    target_create: unsafe extern "C" fn(*mut ANativeWindow, *mut *mut ACameraOutputTarget) -> c_int,
+    target_create: unsafe extern "C" fn(*const c_void, *mut *mut ACameraOutputTarget) -> c_int,
     target_free: unsafe extern "C" fn(*mut ACameraOutputTarget),
     req_add_target: unsafe extern "C" fn(*mut ACaptureRequest, *const ACameraOutputTarget) -> c_int,
     cont_create: unsafe extern "C" fn(*mut *mut ACaptureSessionOutputContainer) -> c_int,
     cont_free: unsafe extern "C" fn(*mut ACaptureSessionOutputContainer),
-    out_create: unsafe extern "C" fn(*mut ANativeWindow, *mut *mut ACaptureSessionOutput) -> c_int,
+    out_create: unsafe extern "C" fn(*const c_void, *mut *mut ACaptureSessionOutput) -> c_int,
     out_free: unsafe extern "C" fn(*mut ACaptureSessionOutput),
     cont_add: unsafe extern "C" fn(*mut ACaptureSessionOutputContainer, *const ACaptureSessionOutput) -> c_int,
     dev_create_sess: unsafe extern "C" fn(*mut ACameraDevice, *const ACaptureSessionOutputContainer, *const ACameraCaptureSession_stateCallbacks, *mut *mut ACameraCaptureSession) -> c_int,
@@ -95,7 +97,7 @@ struct CamApi {
 
     ir_new: unsafe extern "C" fn(i32, i32, i32, i32, *mut *mut AImageReader) -> c_int,
     ir_delete: unsafe extern "C" fn(*mut AImageReader),
-    ir_get_win: unsafe extern "C" fn(*mut AImageReader, *mut *mut ANativeWindow) -> c_int,
+    ir_get_nh: unsafe extern "C" fn(*mut AImageReader, *mut *mut c_void) -> c_int,
     ir_set_listener: unsafe extern "C" fn(*mut AImageReader, *mut AImageReader_ImageListener) -> c_int,
     ir_acquire: unsafe extern "C" fn(*mut AImageReader, *mut *mut AImage) -> c_int,
     img_delete: unsafe extern "C" fn(*mut AImage),
@@ -121,10 +123,10 @@ fn cam_api() -> Option<&'static CamApi> {
             }
             ptr::null_mut()
         };
-        let cam = open_any(&["libcamera2ndk.so", "/system/lib64/libcamera2ndk.so"]);
-        let med = open_any(&["libmediandk.so", "/system/lib64/libmediandk.so"]);
+        let cam = open_any(&["libcamera2ndk_vendor.so", "/vendor/lib64/libcamera2ndk_vendor.so"]);
+        let med = open_any(&["libmediandk.so"]);
         if cam.is_null() || med.is_null() {
-            log_msg(ANDROID_LOG_WARN, "Failed to dlopen libcamera2ndk.so / libmediandk.so");
+            log_msg(ANDROID_LOG_WARN, "Failed to dlopen libcamera2ndk_vendor.so / libmediandk.so");
             return None;
         }
         macro_rules! load {
@@ -164,7 +166,7 @@ fn cam_api() -> Option<&'static CamApi> {
             sess_close: load!(cam, "ACameraCaptureSession_close"),
             ir_new: load!(med, "AImageReader_new"),
             ir_delete: load!(med, "AImageReader_delete"),
-            ir_get_win: load!(med, "AImageReader_getWindow"),
+            ir_get_nh: load!(med, "AImageReader_getWindowNativeHandle"),
             ir_set_listener: load!(med, "AImageReader_setImageListener"),
             ir_acquire: load!(med, "AImageReader_acquireLatestImage"),
             img_delete: load!(med, "AImage_delete"),
@@ -231,8 +233,14 @@ unsafe extern "C" fn on_image_cb(ctx: *mut c_void, reader: *mut AImageReader) {
     (api.img_delete)(img);
 }
 
-/// Capture front-camera NV21 frames in a loop until `on_frame` returns true, `cancel` is set, or `timeout` elapses.
-pub fn run_front_camera_loop<F>(cancel: &Arc<AtomicBool>, timeout: Duration, mut on_frame: F) -> bool
+/// Capture front-camera NV21 frames via vendor Camera2 NDK, optionally rendering live preview
+/// directly onto `preview_nh` (`native_handle_t*` from `ISession::enroll`).
+pub fn run_front_camera_loop<F>(
+    cancel: &Arc<AtomicBool>,
+    timeout: Duration,
+    preview_nh: Option<&NativeHandleBuf>,
+    mut on_frame: F,
+) -> bool
 where
     F: FnMut(&[u8], i32, i32, i32) -> bool,
 {
@@ -283,8 +291,13 @@ where
         let mut listener = AImageReader_ImageListener { context: slot_ptr, on_image_available: Some(on_image_cb) };
         let _ = (api.ir_set_listener)(reader, &mut listener);
 
-        let mut window: *mut ANativeWindow = ptr::null_mut();
-        let _ = (api.ir_get_win)(reader, &mut window);
+        let mut reader_nh: *mut c_void = ptr::null_mut();
+        if (api.ir_get_nh)(reader, &mut reader_nh) != 0 || reader_nh.is_null() {
+            log_msg(ANDROID_LOG_WARN, "AImageReader_getWindowNativeHandle failed");
+            (api.ir_delete)(reader);
+            (api.mgr_delete)(mgr);
+            return false;
+        }
 
         let mut dev: *mut ACameraDevice = ptr::null_mut();
         let mut dev_cb = ACameraDevice_StateCallbacks { context: ptr::null_mut(), on_disconnected: None, on_error: None };
@@ -295,17 +308,38 @@ where
             (api.mgr_delete)(mgr);
             return false;
         }
-        log_msg(ANDROID_LOG_INFO, &format!("Opened front camera id={}", cam_id_str));
+        log_msg(
+            ANDROID_LOG_INFO,
+            &format!("Opened front camera id={} (preview={})", cam_id_str, preview_nh.is_some()),
+        );
 
-        let (mut req, mut target, mut out_c, mut s_out, mut sess) = (
+        let (mut req, mut target_ir, mut out_c, mut s_out_ir, mut sess) = (
             ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), ptr::null_mut()
         );
+        let (mut target_prev, mut s_out_prev) = (ptr::null_mut(), ptr::null_mut());
+
         let _ = (api.dev_create_req)(dev, TEMPLATE_PREVIEW, &mut req);
-        let _ = (api.target_create)(window, &mut target);
-        if !req.is_null() && !target.is_null() { let _ = (api.req_add_target)(req, target); }
+        let _ = (api.target_create)(reader_nh, &mut target_ir);
+        if !req.is_null() && !target_ir.is_null() {
+            let _ = (api.req_add_target)(req, target_ir);
+        }
         let _ = (api.cont_create)(&mut out_c);
-        let _ = (api.out_create)(window, &mut s_out);
-        if !out_c.is_null() && !s_out.is_null() { let _ = (api.cont_add)(out_c, s_out); }
+        let _ = (api.out_create)(reader_nh, &mut s_out_ir);
+        if !out_c.is_null() && !s_out_ir.is_null() {
+            let _ = (api.cont_add)(out_c, s_out_ir);
+        }
+
+        // Attach Settings' live preview Surface (native_handle_t*) as a second Camera2 target!
+        if let Some(pnh) = preview_nh {
+            let p_ptr = pnh.as_ptr();
+            if (api.out_create)(p_ptr, &mut s_out_prev) == 0 && !s_out_prev.is_null()
+                && (api.target_create)(p_ptr, &mut target_prev) == 0 && !target_prev.is_null()
+            {
+                let _ = (api.cont_add)(out_c, s_out_prev);
+                let _ = (api.req_add_target)(req, target_prev);
+                log_msg(ANDROID_LOG_INFO, "Attached live previewSurface target to Camera2 session");
+            }
+        }
 
         let sess_cb = ACameraCaptureSession_stateCallbacks { context: ptr::null_mut(), on_closed: None, on_ready: None, on_active: None };
         let mut matched = false;
@@ -329,9 +363,11 @@ where
             (api.sess_close)(sess);
         }
 
-        if !s_out.is_null() { (api.out_free)(s_out); }
+        if !s_out_prev.is_null() { (api.out_free)(s_out_prev); }
+        if !target_prev.is_null() { (api.target_free)(target_prev); }
+        if !s_out_ir.is_null() { (api.out_free)(s_out_ir); }
         if !out_c.is_null() { (api.cont_free)(out_c); }
-        if !target.is_null() { (api.target_free)(target); }
+        if !target_ir.is_null() { (api.target_free)(target_ir); }
         if !req.is_null() { (api.req_free)(req); }
         let _ = (api.dev_close)(dev);
         (api.ir_delete)(reader);

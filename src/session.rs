@@ -102,33 +102,38 @@ fn start_cancel(sess: &FaceSession) -> Arc<AtomicBool> {
     flag
 }
 
-fn spawn_enroll(sess: Arc<FaceSession>, cancel: Arc<AtomicBool>) {
+fn spawn_enroll(
+    sess: Arc<FaceSession>,
+    cancel: Arc<AtomicBool>,
+    preview_nh: Option<NativeHandleBuf>,
+) {
     thread::spawn(move || {
         let user_id = sess.user_id;
         engine().lock().unwrap().prepare();
         let mut enrolled_id: Option<i32> = None;
-        let ok = run_front_camera_loop(&cancel, Duration::from_secs(20), |nv21, w, h, rot| {
-            let mut eng = engine().lock().unwrap();
-            if let Ok(face_id) = eng.enroll_frame(user_id, nv21, w, h, rot) {
-                enrolled_id = Some(face_id);
-                return true;
-            }
-            false
-        });
-        if ok && !cancel.load(Ordering::SeqCst) {
-            if let Some(face_id) = enrolled_id {
-                // Progressive steps so ColorOS FaceEnrollNewActivity animates 0% -> 100% cleanly
-                for rem in [60, 40, 20, 0] {
-                    if cancel.load(Ordering::SeqCst) {
-                        return;
+        let ok = run_front_camera_loop(
+            &cancel,
+            Duration::from_secs(20),
+            preview_nh.as_ref(),
+            |nv21, w, h, rot| {
+                let res = engine().lock().unwrap().enroll_frame(user_id, nv21, w, h, rot);
+                if let Ok(face_id) = res {
+                    enrolled_id = Some(face_id);
+                    for rem in [60, 40, 20, 0] {
+                        if cancel.load(Ordering::SeqCst) {
+                            return true;
+                        }
+                        sess.cb.on_enrollment_progress(face_id, rem);
+                        if rem > 0 {
+                            thread::sleep(Duration::from_millis(120));
+                        }
                     }
-                    sess.cb.on_enrollment_progress(face_id, rem);
-                    if rem > 0 {
-                        thread::sleep(Duration::from_millis(120));
-                    }
+                    return true;
                 }
-            }
-        } else if !cancel.load(Ordering::SeqCst) {
+                false
+            },
+        );
+        if (!ok || enrolled_id.is_none()) && !cancel.load(Ordering::SeqCst) {
             sess.cb.on_error(ERR_UNABLE_TO_PROCESS, 0);
         }
     });
@@ -141,7 +146,7 @@ fn spawn_authenticate(sess: Arc<FaceSession>, op_id: i64, cancel: Arc<AtomicBool
         let mut matched_id: Option<i32> = None;
         engine().lock().unwrap().prepare();
 
-        let ok = run_front_camera_loop(&cancel, Duration::from_secs(8), |nv21, w, h, rot| {
+        let ok = run_front_camera_loop(&cancel, Duration::from_secs(8), None, |nv21, w, h, rot| {
             let eng = engine().lock().unwrap();
             if let Some(fid) = eng.authenticate_frame(user_id, nv21, w, h, rot) {
                 matched_id = Some(fid);
@@ -162,7 +167,7 @@ fn spawn_authenticate(sess: Arc<FaceSession>, op_id: i64, cancel: Arc<AtomicBool
 
 fn spawn_detect(sess: Arc<FaceSession>, cancel: Arc<AtomicBool>) {
     thread::spawn(move || {
-        let ok = run_front_camera_loop(&cancel, Duration::from_secs(5), |_nv21, _w, _h, _rot| true);
+        let ok = run_front_camera_loop(&cancel, Duration::from_secs(5), None, |_nv21, _w, _h, _rot| true);
         if ok && !cancel.load(Ordering::SeqCst) {
             sess.cb.on_interaction_detected();
         }
@@ -208,9 +213,13 @@ unsafe extern "C" fn session_on_transact(
         // 4: enroll(hat, type, features, previewSurface) -> ICancellationSignal
         // 16: enrollWithContext(hat, type, features, previewSurface, context) -> ICancellationSignal
         4 | 16 => {
+            skip_parcelable(in_p);        // HardwareAuthToken hat
+            let _enroll_type = read_byte(in_p);
+            let _features = read_byte_array(in_p);
+            let preview_nh = read_native_handle(in_p);
             let cancel = start_cancel(&sess);
             let cancel_b = new_cancel_binder(cancel.clone(), sess.cb.clone());
-            spawn_enroll(sess, cancel);
+            spawn_enroll(sess, cancel, preview_nh);
             let r = write_ok(out_p);
             if r != STATUS_OK { return r; }
             AParcel_writeStrongBinder(out_p, cancel_b)

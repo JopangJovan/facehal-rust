@@ -118,16 +118,16 @@ impl MegviiEngine {
         let _ = fs::create_dir_all(STORE_PATH);
         let init_res = (|| -> Result<MegviiApi, String> {
             let _h_meg = load_so_any(&[
-                "/system_ext/lib64/face/libmegface.so",
                 "/vendor/lib64/face/libmegface.so",
+                "/system_ext/lib64/face/libmegface.so",
             ])?;
             let h_ca = load_so_any(&[
-                "/system_ext/lib64/face/libFaceDetectCA.so",
                 "/vendor/lib64/face/libFaceDetectCA.so",
+                "/system_ext/lib64/face/libFaceDetectCA.so",
             ])?;
             let h_unlock = load_so_any(&[
-                "/system_ext/lib64/face/libMegviiUnlock.so",
                 "/vendor/lib64/face/libMegviiUnlock.so",
+                "/system_ext/lib64/face/libMegviiUnlock.so",
             ])?;
 
             unsafe {

@@ -42,6 +42,7 @@ pub type OnCreate = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
 pub type OnDestroy = unsafe extern "C" fn(*mut c_void);
 pub type OnTransact = unsafe extern "C" fn(*mut AIBinder, u32, *const AParcel, *mut AParcel) -> i32;
 type Int32ArrayAlloc = unsafe extern "C" fn(*mut c_void, i32, *mut *mut i32) -> bool;
+type ByteArrayAlloc = unsafe extern "C" fn(*mut c_void, i32, *mut *mut i8) -> bool;
 
 #[link(name = "binder_ndk")]
 extern "C" {
@@ -82,6 +83,12 @@ extern "C" {
         data: *mut c_void,
         alloc: Int32ArrayAlloc,
     ) -> i32;
+    pub fn AParcel_readByteArray(
+        p: *const AParcel,
+        data: *mut c_void,
+        alloc: ByteArrayAlloc,
+    ) -> i32;
+    pub fn AParcel_readParcelFileDescriptor(p: *const AParcel, fd: *mut c_int) -> i32;
 
     pub fn AParcel_writeInt32(p: *mut AParcel, v: i32) -> i32;
     pub fn AParcel_writeInt64(p: *mut AParcel, v: i64) -> i32;
@@ -166,6 +173,89 @@ pub unsafe fn read_i32_array(p: *const AParcel) -> Vec<i32> {
     let mut v = Vec::new();
     let _ = AParcel_readInt32Array(p, (&mut v as *mut Vec<i32>) as *mut c_void, i32_alloc);
     v
+}
+
+unsafe extern "C" fn byte_alloc(data: *mut c_void, len: i32, buf: *mut *mut i8) -> bool {
+    if len < 0 { return false; }
+    let v = &mut *(data as *mut Vec<i8>);
+    v.resize(len as usize, 0);
+    *buf = v.as_mut_ptr();
+    true
+}
+
+pub unsafe fn read_byte_array(p: *const AParcel) -> Vec<i8> {
+    let mut v = Vec::new();
+    let _ = AParcel_readByteArray(p, (&mut v as *mut Vec<i8>) as *mut c_void, byte_alloc);
+    v
+}
+
+/// Owned `native_handle_t` buffer (`[version=12, numFds, numInts, fds..., ints...]`).
+pub struct NativeHandleBuf {
+    raw: Vec<i32>,
+    fds: Vec<c_int>,
+}
+
+unsafe impl Send for NativeHandleBuf {}
+
+impl NativeHandleBuf {
+    pub fn as_ptr(&self) -> *const c_void {
+        self.raw.as_ptr() as *const c_void
+    }
+}
+
+impl Drop for NativeHandleBuf {
+    fn drop(&mut self) {
+        extern "C" { fn close(fd: c_int) -> c_int; }
+        for &fd in &self.fds {
+            if fd >= 0 {
+                unsafe { close(fd); }
+            }
+        }
+    }
+}
+
+/// Read an `@nullable android.hardware.common.NativeHandle` from an `AParcel`.
+pub unsafe fn read_native_handle(p: *const AParcel) -> Option<NativeHandleBuf> {
+    let presence = read_i32(p);
+    if presence == 0 {
+        return None;
+    }
+    let start = AParcel_getDataPosition(p);
+    let size = read_i32(p);
+
+    // fds: ParcelFileDescriptor[]
+    let fd_count = read_i32(p).clamp(0, 64) as usize;
+    let mut fds = Vec::with_capacity(fd_count);
+    for _ in 0..fd_count {
+        let fd_pres = read_i32(p);
+        if fd_pres != 0 {
+            let _has_comm = read_i32(p);
+            let mut fd: c_int = -1;
+            if AParcel_readParcelFileDescriptor(p, &mut fd) == STATUS_OK && fd >= 0 {
+                fds.push(fd);
+            }
+        }
+    }
+
+    // ints: int[]
+    let ints = read_i32_array(p);
+    if size >= 4 {
+        let _ = AParcel_setDataPosition(p, start + size);
+    }
+
+    if fds.is_empty() && ints.is_empty() {
+        return None;
+    }
+
+    let mut raw = Vec::with_capacity(3 + fds.len() + ints.len());
+    raw.push(12); // sizeof(native_handle_t)
+    raw.push(fds.len() as i32);
+    raw.push(ints.len() as i32);
+    for &fd in &fds {
+        raw.push(fd);
+    }
+    raw.extend_from_slice(&ints);
+    Some(NativeHandleBuf { raw, fds })
 }
 
 /// Skip a standard AIDL VintfStability parcelable (presence + size header) cleanly
