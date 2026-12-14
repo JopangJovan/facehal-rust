@@ -105,19 +105,12 @@ fn start_cancel(sess: &FaceSession) -> Arc<AtomicBool> {
 fn spawn_enroll(sess: Arc<FaceSession>, cancel: Arc<AtomicBool>) {
     thread::spawn(move || {
         let user_id = sess.user_id;
-        let face_id = {
-            let eng = engine().lock().unwrap();
-            let existing = eng.list_enrollments(user_id);
-            existing.last().copied().unwrap_or(0) + 1
-        };
-        let mut progress = 0i32;
+        engine().lock().unwrap().prepare();
         let ok = run_front_camera_loop(&cancel, Duration::from_secs(20), |nv21, w, h, rot| {
-            let eng = engine().lock().unwrap();
-            if eng.enroll_frame(user_id, face_id, nv21, w, h, rot).is_ok() {
-                progress += 1;
-                let rem = (3 - progress).max(0);
-                sess.cb.on_enrollment_progress(face_id, rem);
-                return rem == 0;
+            let mut eng = engine().lock().unwrap();
+            if let Ok(face_id) = eng.enroll_frame(user_id, nv21, w, h, rot) {
+                sess.cb.on_enrollment_progress(face_id, 0);
+                return true;
             }
             false
         });
@@ -132,6 +125,7 @@ fn spawn_authenticate(sess: Arc<FaceSession>, op_id: i64, cancel: Arc<AtomicBool
         let user_id = sess.user_id;
         let auth_id = *sess.auth_id.lock().unwrap();
         let mut matched_id: Option<i32> = None;
+        engine().lock().unwrap().prepare();
 
         let ok = run_front_camera_loop(&cancel, Duration::from_secs(8), |nv21, w, h, rot| {
             let eng = engine().lock().unwrap();

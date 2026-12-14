@@ -1,12 +1,20 @@
 #![allow(non_camel_case_types, non_snake_case, dead_code)]
 
-use std::ffi::{c_char, c_int, c_void, CString};
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::fs;
-use std::path::PathBuf;
 use std::ptr;
 use std::sync::{Mutex, OnceLock};
 
-use crate::binder::{log_msg, ANDROID_LOG_ERROR, ANDROID_LOG_INFO, ANDROID_LOG_WARN};
+use crate::binder::{log_msg, ANDROID_LOG_ERROR, ANDROID_LOG_INFO};
+
+const STORE_PATH: &str = "/data/vendor_de/0/facedata";
+const STORE_PATH_C: &[u8] = b"/data/vendor_de/0/facedata\0";
+const MODEL_PATH_C: &[u8] = b"/vendor/etc/face/model_file\0";
+const PANORAMA_PATH_C: &[u8] = b"/vendor/etc/face/panorama_mgb\0";
+const EMPTY_C: &[u8] = b"\0";
+
+const FEATURE_BUF_SIZE: usize = 10_000;
+const FACE_DATA_BUF_SIZE: usize = 40_000;
 
 const RTLD_NOW: c_int = 2;
 const RTLD_GLOBAL: c_int = 0x100;
@@ -14,39 +22,50 @@ const RTLD_GLOBAL: c_int = 0x100;
 extern "C" {
     fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    fn dlerror() -> *const c_char;
 }
 
-type FnCreateHandle = unsafe extern "C" fn(*mut *mut c_void) -> c_int;
-type FnInitHandle = unsafe extern "C" fn(*mut c_void, *const u8, usize, *const c_char) -> c_int;
-type FnReleaseHandle = unsafe extern "C" fn(*mut c_void) -> c_int;
-type FnSaveFeature = unsafe extern "C" fn(
+type FnInitMockTee = unsafe extern "C" fn(*const c_char);
+type FnAddFeature = unsafe extern "C" fn(*const u8, *mut c_int) -> c_int;
+type FnRemoveFeature = unsafe extern "C" fn(c_int) -> c_int;
+type FnGetFeatureCount = unsafe extern "C" fn() -> c_int;
+type FnInitDefaultConfig = unsafe extern "C" fn(*mut u8, u32, u32, u32, u32);
+type FnMgInitHandle = unsafe extern "C" fn(*mut *mut c_void, *const c_char) -> c_int;
+type FnMgSetConfigInternal = unsafe extern "C" fn(*mut c_void, *const u8) -> c_int;
+type FnMgInitAllWithPath =
+    unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char, *const c_char) -> c_int;
+type FnMgPrepare = unsafe extern "C" fn(*mut c_void) -> c_int;
+type FnMgReset = unsafe extern "C" fn(*mut c_void) -> c_int;
+type FnMgCompare = unsafe extern "C" fn(
     *mut c_void,
     *const u8,
     c_int,
+    c_int,
+    c_int,
+    c_int,
+    c_int,
+    *mut c_int,
+) -> c_int;
+type FnMgSaveFeature = unsafe extern "C" fn(
+    *mut c_void,
+    *const u8,
     c_int,
     c_int,
     c_int,
     c_int,
     *mut u8,
-    *mut c_int,
-) -> c_int;
-type FnCompare = unsafe extern "C" fn(
-    *mut c_void,
-    *const u8,
-    c_int,
-    c_int,
-    c_int,
-    c_int,
-    *const u8,
-    c_int,
-    *mut f32,
+    *mut u8,
 ) -> c_int;
 
 struct MegviiApi {
     handle: *mut c_void,
-    save_feature: Option<FnSaveFeature>,
-    compare: Option<FnCompare>,
-    release_handle: Option<FnReleaseHandle>,
+    mg_prepare: FnMgPrepare,
+    mg_reset: FnMgReset,
+    mg_compare: FnMgCompare,
+    mg_save_feature: FnMgSaveFeature,
+    ca_add_feature: FnAddFeature,
+    ca_remove_feature: FnRemoveFeature,
+    ca_get_feature_count: FnGetFeatureCount,
 }
 
 unsafe impl Send for MegviiApi {}
@@ -57,205 +76,227 @@ pub fn engine() -> &'static Mutex<MegviiEngine> {
     ENGINE.get_or_init(|| Mutex::new(MegviiEngine::init()))
 }
 
+fn load_so_any(paths: &[&str]) -> Result<*mut c_void, String> {
+    let mut last_err = String::new();
+    for p in paths {
+        let cs = CString::new(*p).unwrap();
+        let h = unsafe { dlopen(cs.as_ptr(), RTLD_NOW | RTLD_GLOBAL) };
+        if !h.is_null() {
+            return Ok(h);
+        }
+        let err = unsafe {
+            let ep = dlerror();
+            if ep.is_null() { "unknown".to_string() } else { CStr::from_ptr(ep).to_string_lossy().into_owned() }
+        };
+        last_err = format!("dlopen({}) failed: {}", p, err);
+    }
+    Err(last_err)
+}
+
+unsafe fn sym(h: *mut c_void, name: &str) -> Result<*mut c_void, String> {
+    let cs = CString::new(name).unwrap();
+    let p = dlsym(h, cs.as_ptr());
+    if p.is_null() {
+        Err(format!("dlsym({}) failed", name))
+    } else {
+        Ok(p)
+    }
+}
+
+unsafe fn vtable_fn<T>(base: *const u8, offset: usize) -> T {
+    let fn_ptr = *(base.add(offset) as *const *const c_void);
+    std::mem::transmute_copy(&fn_ptr)
+}
+
 pub struct MegviiEngine {
     api: Option<MegviiApi>,
-    model_loaded: bool,
+    last_face_id: i32,
 }
 
 impl MegviiEngine {
     fn init() -> Self {
-        unsafe {
-            // Preload Megvii dependency chain globally
-            for dep in [
+        let _ = fs::create_dir_all(STORE_PATH);
+        let init_res = (|| -> Result<MegviiApi, String> {
+            let _h_meg = load_so_any(&[
+                "/system_ext/lib64/face/libmegface.so",
                 "/vendor/lib64/face/libmegface.so",
+            ])?;
+            let h_ca = load_so_any(&[
+                "/system_ext/lib64/face/libFaceDetectCA.so",
                 "/vendor/lib64/face/libFaceDetectCA.so",
-            ] {
-                let c = CString::new(dep).unwrap();
-                let _ = dlopen(c.as_ptr(), RTLD_NOW | RTLD_GLOBAL);
-            }
+            ])?;
+            let h_unlock = load_so_any(&[
+                "/system_ext/lib64/face/libMegviiUnlock.so",
+                "/vendor/lib64/face/libMegviiUnlock.so",
+            ])?;
 
-            let lib_path = CString::new("/vendor/lib64/face/libMegviiUnlock.so").unwrap();
-            let lib = dlopen(lib_path.as_ptr(), RTLD_NOW | RTLD_GLOBAL);
-            if lib.is_null() {
-                log_msg(
-                    ANDROID_LOG_WARN,
-                    "libMegviiUnlock.so not found; face engine running in fallback mode",
-                );
-                return Self {
-                    api: None,
-                    model_loaded: false,
-                };
-            }
+            unsafe {
+                let ca_init_tee: FnInitMockTee = std::mem::transmute(sym(h_ca, "initMockTeeHandler")?);
+                let ca_face_compare = sym(h_ca, "FaceCompare")?;
+                let ca_add_feature: FnAddFeature = std::mem::transmute(sym(h_ca, "addFeature")?);
+                let ca_remove_feature: FnRemoveFeature = std::mem::transmute(sym(h_ca, "removeFeature")?);
+                let ca_get_feature_count: FnGetFeatureCount = std::mem::transmute(sym(h_ca, "getFeatureCount")?);
 
-            let sym = |name: &str| -> *mut c_void {
-                let cs = CString::new(name).unwrap();
-                dlsym(lib, cs.as_ptr())
-            };
+                let fn_init_cfg: FnInitDefaultConfig =
+                    std::mem::transmute(sym(h_unlock, "_mg_face_unlock_init_default_config")?);
+                let mg_unlock_base = sym(h_unlock, "mg_unlock")? as *const u8;
+                let mg_internal_base = sym(h_unlock, "mg_unlock_internal")? as *const u8;
 
-            let create_p = sym("mg_unlock_create_handle");
-            let init_p = sym("mg_unlock_init_handle");
-            let save_p = sym("mg_unlock_save_feature");
-            let cmp_p = sym("mg_unlock_compare");
-            let rel_p = sym("mg_unlock_release_handle");
+                let mg_init_handle: FnMgInitHandle = vtable_fn(mg_unlock_base, 0x00);
+                let mg_init_all_path: FnMgInitAllWithPath = vtable_fn(mg_unlock_base, 0x10);
+                let mg_prepare: FnMgPrepare = vtable_fn(mg_unlock_base, 0x48);
+                let mg_reset: FnMgReset = vtable_fn(mg_unlock_base, 0x50);
+                let mg_compare: FnMgCompare = vtable_fn(mg_unlock_base, 0x58);
+                let mg_save_feature: FnMgSaveFeature = vtable_fn(mg_unlock_base, 0x60);
+                let mg_set_cfg_internal: FnMgSetConfigInternal = vtable_fn(mg_internal_base, 0x08);
 
-            let mut handle: *mut c_void = ptr::null_mut();
-            let mut model_loaded = false;
+                ca_init_tee(STORE_PATH_C.as_ptr() as *const c_char);
 
-            if !create_p.is_null() {
-                let create_fn: FnCreateHandle = std::mem::transmute(create_p);
-                if create_fn(&mut handle) == 0 && !handle.is_null() && !init_p.is_null() {
-                    if let Ok(model_bytes) = fs::read("/vendor/etc/face/model_file") {
-                        let init_fn: FnInitHandle = std::mem::transmute(init_p);
-                        let cfg = CString::new("/vendor/etc/face").unwrap();
-                        let rc = init_fn(handle, model_bytes.as_ptr(), model_bytes.len(), cfg.as_ptr());
-                        if rc == 0 {
-                            model_loaded = true;
-                            log_msg(
-                                ANDROID_LOG_INFO,
-                                &format!(
-                                    "Megvii Face++ initialized ({} byte model)",
-                                    model_bytes.len()
-                                ),
-                            );
-                        } else {
-                            log_msg(
-                                ANDROID_LOG_WARN,
-                                &format!("mg_unlock_init_handle returned {}", rc),
-                            );
-                        }
-                    } else {
-                        log_msg(ANDROID_LOG_ERROR, "Missing /vendor/etc/face/model_file");
-                    }
+                let mut handle: *mut c_void = ptr::null_mut();
+                let r = mg_init_handle(&mut handle, STORE_PATH_C.as_ptr() as *const c_char);
+                if r != 0 || handle.is_null() {
+                    return Err(format!("mg_init_handle failed ret={}", r));
                 }
-            }
 
-            Self {
-                api: Some(MegviiApi {
+                let mut cfg = [0u8; 0xe0];
+                fn_init_cfg(cfg.as_mut_ptr(), 0xe0, 2, 0, 70);
+                *(cfg.as_mut_ptr().add(0x50) as *mut *mut c_void) = ca_face_compare;
+                let _ = mg_set_cfg_internal(handle, cfg.as_ptr());
+
+                let rm = mg_init_all_path(
                     handle,
-                    save_feature: if save_p.is_null() { None } else { Some(std::mem::transmute(save_p)) },
-                    compare: if cmp_p.is_null() { None } else { Some(std::mem::transmute(cmp_p)) },
-                    release_handle: if rel_p.is_null() { None } else { Some(std::mem::transmute(rel_p)) },
-                }),
-                model_loaded,
-            }
-        }
-    }
-
-    pub fn is_ready(&self) -> bool {
-        self.model_loaded && self.api.is_some()
-    }
-
-    fn user_dir(user_id: i32) -> PathBuf {
-        PathBuf::from(format!("/data/vendor_de/{}/facehal-rust", user_id))
-    }
-
-    fn template_path(user_id: i32, face_id: i32) -> PathBuf {
-        Self::user_dir(user_id).join(format!("face_{}.tpl", face_id))
-    }
-
-    pub fn list_enrollments(&self, user_id: i32) -> Vec<i32> {
-        let mut ids = Vec::new();
-        if let Ok(entries) = fs::read_dir(Self::user_dir(user_id)) {
-            for e in entries.flatten() {
-                if let Some(name) = e.file_name().to_str() {
-                    if let Some(rest) = name.strip_prefix("face_").and_then(|s| s.strip_suffix(".tpl")) {
-                        if let Ok(id) = rest.parse::<i32>() {
-                            ids.push(id);
-                        }
-                    }
+                    MODEL_PATH_C.as_ptr() as *const c_char,
+                    PANORAMA_PATH_C.as_ptr() as *const c_char,
+                    EMPTY_C.as_ptr() as *const c_char,
+                );
+                if rm != 0 {
+                    return Err(format!("mg_init_all_with_path failed ret={}", rm));
                 }
+
+                let cnt = ca_get_feature_count();
+                log_msg(
+                    ANDROID_LOG_INFO,
+                    &format!("Megvii Face++ initialized cleanly (enrolled={})", cnt),
+                );
+                Ok(MegviiApi {
+                    handle,
+                    mg_prepare,
+                    mg_reset,
+                    mg_compare,
+                    mg_save_feature,
+                    ca_add_feature,
+                    ca_remove_feature,
+                    ca_get_feature_count,
+                })
+            }
+        })();
+
+        match init_res {
+            Ok(api) => Self { api: Some(api), last_face_id: 1 },
+            Err(e) => {
+                log_msg(ANDROID_LOG_ERROR, &format!("Megvii init error: {}", e));
+                Self { api: None, last_face_id: 1 }
             }
         }
-        ids.sort();
-        ids
     }
 
-    pub fn remove_enrollment(&self, user_id: i32, face_id: i32) {
-        let _ = fs::remove_file(Self::template_path(user_id, face_id));
+    pub fn prepare(&self) {
+        if let Some(api) = &self.api {
+            unsafe {
+                let _ = (api.mg_reset)(api.handle);
+                let _ = (api.mg_prepare)(api.handle);
+            }
+        }
     }
 
-    /// Extract a face feature template from an NV21 frame and persist it.
+    pub fn list_enrollments(&self, _user_id: i32) -> Vec<i32> {
+        if let Some(api) = &self.api {
+            let cnt = unsafe { (api.ca_get_feature_count)() };
+            if cnt > 0 {
+                return vec![self.last_face_id.max(1)];
+            }
+        }
+        if fs::metadata(format!("{}/feature", STORE_PATH)).map(|m| m.len() > 0).unwrap_or(false) {
+            return vec![1];
+        }
+        Vec::new()
+    }
+
+    pub fn remove_enrollment(&self, _user_id: i32, face_id: i32) {
+        if let Some(api) = &self.api {
+            unsafe { let _ = (api.ca_remove_feature)(face_id); }
+        }
+        let _ = fs::remove_file(format!("{}/feature", STORE_PATH));
+    }
+
     pub fn enroll_frame(
-        &self,
-        user_id: i32,
-        face_id: i32,
+        &mut self,
+        _user_id: i32,
         nv21: &[u8],
         width: i32,
         height: i32,
         rotation: i32,
-    ) -> Result<(), i32> {
-        let Some(api) = &self.api else {
-            return Err(-1);
-        };
-        let Some(save_fn) = api.save_feature else {
-            return Err(-2);
-        };
-        if api.handle.is_null() || !self.model_loaded {
-            return Err(-3);
-        }
-
-        let mut feature = vec![0u8; 65536];
-        let mut feat_len: c_int = feature.len() as c_int;
-        let rc = unsafe {
-            save_fn(
+    ) -> Result<i32, i32> {
+        let api = self.api.as_ref().ok_or(-1)?;
+        let mut feature = vec![0u8; FEATURE_BUF_SIZE];
+        let mut face_data = vec![0u8; FACE_DATA_BUF_SIZE];
+        let ret = unsafe {
+            (api.mg_save_feature)(
                 api.handle,
                 nv21.as_ptr(),
                 width,
                 height,
                 rotation,
-                0,
-                face_id,
+                -1,
                 feature.as_mut_ptr(),
-                &mut feat_len,
+                face_data.as_mut_ptr(),
             )
         };
-        if rc != 0 || feat_len <= 0 {
-            return Err(rc);
+        if ret == 0 {
+            let mut fid: c_int = 0;
+            let r_add = unsafe { (api.ca_add_feature)(feature.as_ptr(), &mut fid) };
+            unsafe { let _ = (api.mg_reset)(api.handle); }
+            if r_add == 0 {
+                let final_id = if fid > 0 { fid } else { 1 };
+                self.last_face_id = final_id;
+                log_msg(ANDROID_LOG_INFO, &format!("Face enrolled! face_id={}", final_id));
+                Ok(final_id)
+            } else {
+                Err(r_add)
+            }
+        } else {
+            Err(ret)
         }
-        feature.truncate(feat_len as usize);
-        let dir = Self::user_dir(user_id);
-        let _ = fs::create_dir_all(&dir);
-        fs::write(Self::template_path(user_id, face_id), &feature).map_err(|_| -4)?;
-        Ok(())
     }
 
-    /// Compare an NV21 frame against all stored templates for `user_id`.
-    /// Returns `Some(matching_face_id)` on match.
     pub fn authenticate_frame(
         &self,
-        user_id: i32,
+        _user_id: i32,
         nv21: &[u8],
         width: i32,
         height: i32,
         rotation: i32,
     ) -> Option<i32> {
         let api = self.api.as_ref()?;
-        let cmp_fn = api.compare?;
-        if api.handle.is_null() || !self.model_loaded {
-            return None;
+        let mut scores = [0i32; 20];
+        let ret = unsafe {
+            (api.mg_compare)(
+                api.handle,
+                nv21.as_ptr(),
+                width,
+                height,
+                rotation,
+                -1,
+                -1,
+                scores.as_mut_ptr(),
+            )
+        };
+        if ret == 0 {
+            unsafe { let _ = (api.mg_reset)(api.handle); }
+            log_msg(ANDROID_LOG_INFO, &format!("Face auth MATCH! scores={:?}", &scores[..3]));
+            Some(self.last_face_id.max(1))
+        } else {
+            None
         }
-
-        for face_id in self.list_enrollments(user_id) {
-            if let Ok(tpl) = fs::read(Self::template_path(user_id, face_id)) {
-                let mut score: f32 = 0.0;
-                let rc = unsafe {
-                    cmp_fn(
-                        api.handle,
-                        nv21.as_ptr(),
-                        width,
-                        height,
-                        rotation,
-                        0,
-                        tpl.as_ptr(),
-                        tpl.len() as c_int,
-                        &mut score,
-                    )
-                };
-                if rc == 0 && score >= 0.72 {
-                    return Some(face_id);
-                }
-            }
-        }
-        None
     }
 }

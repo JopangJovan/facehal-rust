@@ -1,7 +1,7 @@
 on post-fs-data
     mkdir /data/vendor_de/0/facedata 0770 root system
 
-service vendor.face-default /vendor/bin/hw/android.hardware.biometrics.face-service
+service vendor.face-default /system_ext/bin/facehal-rust
     class hal
     user root
     seclabel u:r:init:s0
