@@ -119,13 +119,13 @@ fn spawn_enroll(
                 let res = engine().lock().unwrap().enroll_frame(user_id, nv21, w, h, rot);
                 if let Ok(face_id) = res {
                     enrolled_id = Some(face_id);
-                    for rem in [60, 40, 20, 0] {
+                    for rem in [4, 3, 2, 1, 0] {
                         if cancel.load(Ordering::SeqCst) {
                             return true;
                         }
                         sess.cb.on_enrollment_progress(face_id, rem);
                         if rem > 0 {
-                            thread::sleep(Duration::from_millis(120));
+                            thread::sleep(Duration::from_millis(250));
                         }
                     }
                     return true;
