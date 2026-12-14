@@ -106,15 +106,29 @@ fn spawn_enroll(sess: Arc<FaceSession>, cancel: Arc<AtomicBool>) {
     thread::spawn(move || {
         let user_id = sess.user_id;
         engine().lock().unwrap().prepare();
+        let mut enrolled_id: Option<i32> = None;
         let ok = run_front_camera_loop(&cancel, Duration::from_secs(20), |nv21, w, h, rot| {
             let mut eng = engine().lock().unwrap();
             if let Ok(face_id) = eng.enroll_frame(user_id, nv21, w, h, rot) {
-                sess.cb.on_enrollment_progress(face_id, 0);
+                enrolled_id = Some(face_id);
                 return true;
             }
             false
         });
-        if !ok && !cancel.load(Ordering::SeqCst) {
+        if ok && !cancel.load(Ordering::SeqCst) {
+            if let Some(face_id) = enrolled_id {
+                // Progressive steps so ColorOS FaceEnrollNewActivity animates 0% -> 100% cleanly
+                for rem in [60, 40, 20, 0] {
+                    if cancel.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    sess.cb.on_enrollment_progress(face_id, rem);
+                    if rem > 0 {
+                        thread::sleep(Duration::from_millis(120));
+                    }
+                }
+            }
+        } else if !cancel.load(Ordering::SeqCst) {
             sess.cb.on_error(ERR_UNABLE_TO_PROCESS, 0);
         }
     });
