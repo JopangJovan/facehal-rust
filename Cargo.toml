@@ -1,0 +1,15 @@
+[package]
+name = "facehal-rust"
+version = "1.0.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[[bin]]
+name = "facehal-rust"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
