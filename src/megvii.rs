@@ -209,6 +209,14 @@ impl MegviiEngine {
         }
     }
 
+    pub fn reset(&self) {
+        if let Some(api) = &self.api {
+            unsafe {
+                let _ = (api.mg_reset)(api.handle);
+            }
+        }
+    }
+
     pub fn list_enrollments(&self, _user_id: i32) -> Vec<i32> {
         if let Some(api) = &self.api {
             let cnt = unsafe { (api.ca_get_feature_count)() };

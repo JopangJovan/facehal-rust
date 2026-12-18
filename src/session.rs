@@ -133,6 +133,7 @@ fn spawn_enroll(
                 false
             },
         );
+        engine().lock().unwrap().reset();
         if (!ok || enrolled_id.is_none()) && !cancel.load(Ordering::SeqCst) {
             sess.cb.on_error(ERR_UNABLE_TO_PROCESS, 0);
         }
@@ -146,7 +147,7 @@ fn spawn_authenticate(sess: Arc<FaceSession>, op_id: i64, cancel: Arc<AtomicBool
         let mut matched_id: Option<i32> = None;
         engine().lock().unwrap().prepare();
 
-        let ok = run_front_camera_loop(&cancel, Duration::from_secs(8), None, |nv21, w, h, rot| {
+        let ok = run_front_camera_loop(&cancel, Duration::from_secs(5), None, |nv21, w, h, rot| {
             let eng = engine().lock().unwrap();
             if let Some(fid) = eng.authenticate_frame(user_id, nv21, w, h, rot) {
                 matched_id = Some(fid);
@@ -154,6 +155,7 @@ fn spawn_authenticate(sess: Arc<FaceSession>, op_id: i64, cancel: Arc<AtomicBool
             }
             false
         });
+        engine().lock().unwrap().reset();
 
         if ok {
             if let Some(fid) = matched_id {

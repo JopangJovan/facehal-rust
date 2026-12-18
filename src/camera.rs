@@ -357,6 +357,7 @@ where
                         matched = true;
                         break;
                     }
+                    std::thread::sleep(Duration::from_millis(80));
                 }
             }
             let _ = (api.sess_stop)(sess);
